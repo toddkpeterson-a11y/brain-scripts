@@ -1,0 +1,22 @@
+# Byte-compiled / optimized / DLL files (Python internals)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment files (to protect your API keys and local passwords)
+.env
+.env.local
+secrets.json
+
+# Local database files
+*.db
+*.sqlite3
+
+# Ignore CSV outputs containing audit data or file names (protects your privacy!)
+*.csv
+vault_audit.csv
+link_suggestions_final.csv
+
+# IDE settings
+.vscode/
+.idea/

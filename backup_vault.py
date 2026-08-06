@@ -1,31 +1,51 @@
+# backup_vault.py
+"""
+Vault Backup Utility (v2 Flat Architecture Edition)
+Location: C:/Users/ToddK/Documents/Developer/brain-scripts/backup_vault.py
+
+Safely creates timestamped snapshots of the Obsidian knowledge vault while 
+skipping system control structures, template caches, private folders, and local git assets.
+"""
+
 import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from config import VAULT_CONFIG
 
-def backup_vault():
+# --- Vault Path & Exclusion Configuration ---
+DEFAULT_VAULT_PATH = Path("C:/Users/ToddK/Documents/Brain")
+VAULT_ROOT = Path(os.getenv("VAULT_ROOT", DEFAULT_VAULT_PATH))
+
+# Resolve backup directory base (Defaults to a sibling 'Vault_Backups' folder)
+DEFAULT_BACKUP_BASE = VAULT_ROOT.parent / "Vault_Backups"
+BACKUP_BASE_DIR = Path(os.getenv("BACKUP_DIR", DEFAULT_BACKUP_BASE))
+
+# Directories to exclude from the backup snapshot to optimize space and secure data
+EXCLUDED_FOLDERS = {
+    "00_CORE",
+    "Templates",
+    "Personal",
+    "Google AI Studio",
+    ".obsidian",
+    ".git",
+    ".trash",
+    "scripts"
+}
+
+def backup_vault() -> bool:
     """Safely back up the Obsidian vault to the configured backup directory."""
-    vault_path = Path(VAULT_CONFIG.vault_path)
-    
-    # Resolve backup directory
-    backup_base = Path(VAULT_CONFIG.backup_dir) if VAULT_CONFIG.backup_dir else vault_path.parent / "Vault_Backups"
-    
     print(f"🔍 Initializing backup sequence...")
-    print(f"   Source Vault:       {vault_path}")
-    print(f"   Backup Destination: {backup_base}")
+    print(f"   Source Vault:       {VAULT_ROOT}")
+    print(f"   Backup Destination: {BACKUP_BASE_DIR}")
     
-    if not vault_path.exists():
-        print(f"❌ [ERROR] Source Vault path does not exist: {vault_path}")
+    if not VAULT_ROOT.exists():
+        print(f"❌ [ERROR] Source Vault path does not exist: {VAULT_ROOT}")
         return False
         
     # Create timestamped folder name
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_folder_name = f"Vault_Backup_{timestamp}"
-    target_backup_dir = backup_base / backup_folder_name
-    
-    # Folders to exclude from backup (keeps size down)
-    exclude_dirs = {'.git', '.trash', '.obsidian'}
+    target_backup_dir = BACKUP_BASE_DIR / backup_folder_name
     
     try:
         os.makedirs(target_backup_dir, exist_ok=True)
@@ -34,12 +54,12 @@ def backup_vault():
         copied_count = 0
         skipped_count = 0
         
-        for root, dirs, files in os.walk(vault_path):
-            # Modify dirs in-place to skip excluded directories
-            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for root, dirs, files in os.walk(VAULT_ROOT):
+            # Modify dirs in-place to prune excluded directories recursively
+            dirs[:] = [d for d in dirs if d not in EXCLUDED_FOLDERS]
             
             # Compute relative path to maintain structure
-            rel_path = Path(root).relative_to(vault_path)
+            rel_path = Path(root).relative_to(VAULT_ROOT)
             dest_root = target_backup_dir / rel_path
             
             os.makedirs(dest_root, exist_ok=True)
@@ -48,12 +68,17 @@ def backup_vault():
                 src_file = Path(root) / file
                 dest_file = dest_root / file
                 
-                # Copy the file
-                shutil.copy2(src_file, dest_file)
-                copied_count += 1
+                try:
+                    shutil.copy2(src_file, dest_file)
+                    copied_count += 1
+                except Exception as file_error:
+                    print(f"⚠️ [WARN] Failed to copy {src_file.name}: {file_error}")
+                    skipped_count += 1
                 
         print(f"\n✅ [SUCCESS] Vault backup completed successfully!")
         print(f"   Total Files Copied: {copied_count}")
+        if skipped_count > 0:
+            print(f"   Files Skipped/Failed: {skipped_count}")
         print(f"   Destination:        {target_backup_dir}")
         return True
         

@@ -1,3 +1,13 @@
+#!/usr/bin/env python3
+"""
+reingest_by_transcript_v8.py - Typed‑Edge & Link‑Rich Edition
+Location: C:/Users/ToddK/Documents/Developer/brain-scripts/reingest_by_transcript_v8.py
+
+Scans the transient transcripts folder, processes raw text via Gemini,
+and produces atomic Markdown notes with full typed edges and internal links.
+Aligns with YT_Ingestor_v6 standard.
+"""
+
 import os
 import sys
 import re
@@ -5,274 +15,281 @@ import json
 import argparse
 import urllib.request
 import urllib.error
+from pathlib import Path
+from datetime import datetime
 
-# Professional script description
-# Pristine REST manual transcript ingestor (v7 Playbook Standard)
-# Built with:
-# - Self-healing dynamic model discovery (scans /v1/models using API key)
-# - Robust multi-platform path normalization (supports Windows backslashes and Linux forward slashes)
-# - Hybrid Token Overlap Matcher with length-penalty defense (100% matching accuracy)
-# - Clean raw REST client architecture bypassing legacy Google SDK dependency conflicts
+# --- Import Centralized Configuration ---
+try:
+    from config import VAULT_CONFIG
+    VAULT_ROOT = Path(VAULT_CONFIG.vault_path)
+    DEFAULT_TRANSCRIPT_DIR = Path(r"C:\Users\ToddK\Documents\Developer\transcripts")
+except ImportError:
+    VAULT_ROOT = Path(r"C:\Users\ToddK\Documents\Brain")
+    DEFAULT_TRANSCRIPT_DIR = Path(r"C:\Users\ToddK\Documents\Developer\transcripts")
 
-def print_banner():
-    print("=" * 80)
-    print("  Pristine REST Manual Transcript Ingestor (v7 Playbook Standard)")
-    print("  Engineered to perfectly pair transcripts and automatically heal model routing.")
-    print("=" * 80)
+# Excluded folders (for safety – not used in this script, but kept for consistency)
+EXCLUDED_FOLDERS = {"00_CORE", "Templates", "Personal", "Google AI Studio", ".obsidian", ".git", ".trash", "scripts"}
 
-def normalize_path(path_str):
-    return path_str.replace('\\', '/')
+# Manifest file to track processed transcripts
+MANIFEST_FILE = Path(__file__).parent / "processed_transcripts.txt"
 
-def clean_string_for_matching(s):
-    # Normalize path separator first
-    s = normalize_path(s)
-    # Extract filename without folders and extension
-    s = os.path.basename(s)
-    s = os.path.splitext(s)[0]
-    s = s.lower().replace('video transcript', '')
-    # Remove common filler words
-    s = re.sub(r'\b(an|the|and|vs|with|for|to|in|of|or|at|by|from|on|a)\b', ' ', s)
-    words = re.findall(r'[a-z0-9]+', s)
-    return [w for w in words if len(w) > 1]
+# ============================================================
+# SYSTEM PROMPT – YT_Ingestor_v6 (Typed‑Edge Edition)
+# ============================================================
+SYSTEM_PROMPT = f"""
+You are a knowledge extraction expert. Your task is to process video transcripts and generate atomic notes following the YT_Ingestor_v6 protocol.
 
-def compute_match_score(t_words, n_words):
-    if not t_words:
-        return 0.0
-    
-    score = 0.0
-    for tw in t_words:
-        word_score = 0.0
-        for nw in n_words:
-            if tw == nw:
-                word_score = max(word_score, 1.0)
-            elif tw in nw or nw in tw:
-                word_score = max(word_score, 0.4)
-            elif len(tw) >= 4 and len(nw) >= 4 and tw[:4] == nw[:4]:
-                word_score = max(word_score, 0.3)
-        score += word_score
-        
-    t_set = set(t_words)
-    n_set = set(n_words)
-    exact_intersection = t_set.intersection(n_set)
-    jaccard = len(exact_intersection) / max(len(t_set), len(n_set)) if max(len(t_set), len(n_set)) > 0 else 0
-    
-    return (score / len(t_words)) * 10 + jaccard
+### INSTRUCTIONS:
+1. Extract source metadata (type, title, video URL if available, channel name if known).
+2. Deconstruct key insights into atomic notes. Each note captures ONE core concept or ONE actionable SOP.
+3. Grounding Rule (CRITICAL): Only extract facts, steps, and concepts explicitly stated in the provided content. Do not add external assumptions or extrapolations.
+4. Flat Vault Compliance (CRITICAL):
+   - This vault is completely flat. All notes live in the root folder.
+   - The `folder:` field MUST be set to `root`. Do NOT use subfolder names.
+5. File Naming: Name each note using the `A - [Topic].md` prefix.
+6. Typed Edges (NEW): Populate the `supports`, `depends_on`, `contradicts`, and `derived_from` fields with appropriate [[NoteName]] links that exist or are plausible. If none, leave empty arrays.
+7. Internal Links (NEW): At the end of the note body, include a `## Related Notes` section with at least 3 relevant internal links ([[NoteName]]) to other notes that this content relates to. If you don't know exact filenames, use descriptive names as placeholders.
 
-def get_active_models(api_key):
-    """Dynamically queries Google's models endpoint to find all active model IDs."""
-    url = f"https://generativelanguage.googleapis.com/v1/models?key={api_key}"
-    req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req) as response:
-            data = json.loads(response.read().decode())
-            model_ids = [m["name"].split("/")[-1] for m in data.get("models", [])]
-            return model_ids
-    except Exception as e:
-        print(f"[!] Warning: Could not dynamically fetch models: {e}")
-        return []
+### OUTPUT FORMAT:
+Output each atomic note as a separate Markdown file block starting with `### File: A - [Topic].md`.
 
-def select_best_model(api_key):
-    """Discovers available models and autoselects the highest Tier-1 Flash model."""
-    available = get_active_models(api_key)
-    if not available:
-        # Secure fallback
-        return "gemini-2.5-flash"
-    
-    # Priority rank for Flash-tier models (higher index = preferred)
-    flash_preferences = [
-        "gemini-1.5-flash",
-        "gemini-2.0-flash",
-        "gemini-2.5-flash",
-        "gemini-3.0-flash",
-        "gemini-3.5-flash",
-        "gemini-3.6-flash"
-    ]
-    
-    discovered_preferences = [m for m in flash_preferences if m in available]
-    if discovered_preferences:
-        selected = discovered_preferences[-1]
-        print(f"[*] Dynamically discovered active model: models/{selected}")
-        return selected
-    
-    # Second-tier search: grab anything with "flash" in its name
-    any_flash = [m for m in available if "flash" in m.lower()]
-    if any_flash:
-        # Return the newest-looking flash model
-        selected = sorted(any_flash)[-1]
-        print(f"[*] Dynamically discovered active model: models/{selected}")
-        return selected
-        
-    print("[*] Falling back to default: models/gemini-2.5-flash")
-    return "gemini-2.5-flash"
+YAML Frontmatter Schema:
+---
+type: playbook OR knowledge_asset
+title: "Descriptive Title"
+description: "1-2 sentence summary of the core insight or SOP."
+tags:
+  - #domain/doing (MANDATORY for playbooks) OR #domain/thinking (MANDATORY for knowledge assets)
+  - #topic-tag
+status: active
+folder: root
+last_updated: {datetime.now().strftime('%Y-%m-%d')}
+source_video: "URL if known, else None"
+source_channel: "Channel Name if known"
+confidence: high OR medium OR low (# brief justification)
+supports: []          # [[Related Note]]
+depends_on: []
+contradicts: []
+derived_from: []
+related_concepts:
+  - [[Concept Name]]
+---
 
-def strip_timestamps(text):
-    """Cleans up transcripts by removing timestamp headers, conversational clutter, etc."""
-    # Strip timestamp lines like [00:12:34] or 12:34
-    lines = text.splitlines()
-    cleaned_lines = []
-    timestamp_pattern = re.compile(r'^\[?\d{1,2}:\d{2}(:\d{2})?\]?\s*')
-    for line in lines:
-        cleaned_line = timestamp_pattern.sub('', line.strip())
-        if cleaned_line:
-            cleaned_lines.append(cleaned_line)
-    return "\n".join(cleaned_lines)
-
-def generate_playbook_content(api_key, model_name, original_note, transcript_text):
-    """Sends a raw REST request to Gemini to restructure the vault note using the transcript."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-    
-    prompt = f"""You are an elite, highly specialized Technical AI Reviewer & Systems Architect.
-Your task is to merge the following original Obsidian vault note with the supplementary lecture/video transcript to produce a premium, fully comprehensive 'v5 Playbook'.
-
-Instructions:
-1. Preserve all existing structured data, metadata, and core code blocks from the original note.
-2. Incorporate the new conceptual details, deep-dive examples, and specific technical tips from the transcript.
-3. Clean up the transcript content, ensuring that conversational filler, repetitions, and timestamp leftovers are deleted.
-4. Synthesize the findings into highly polished, publication-quality technical documentation.
-5. Do NOT include any meta-introductions or conversational greetings in your output. Start directly with the markdown note.
-
-=== ORIGINAL VAULT NOTE ===
-{original_note}
-
-=== TRANSCRIPT CONTENT ===
-{transcript_text}
-
-=== RESTRUCTURED V5 PLAYBOOK ===
+Body Formatting Rules:
+- Playbooks (type: playbook): Include a step-by-step checklist (- [ ]), code blocks, and an IF/THEN decision matrix or configuration table.
+- Knowledge Assets (type: knowledge_asset): Focus on architecture, benchmarks, or conceptual comparisons formatted as structured Markdown (tables, diagrams, bullet points).
+- Include a "### Source" section at the very bottom citing the title, channel, and any source info.
+- IMPORTANT: End every note with a `## Related Notes` section containing at least 3 wikilinks (e.g., [[Concept A]], [[Tool B]], [[Methodology C]]). Use plausible note names; they will be linked later.
 """
 
+# ============================================================
+# HELPERS
+# ============================================================
+def load_manifest() -> set:
+    """Load processed transcript filenames from manifest."""
+    if not MANIFEST_FILE.exists():
+        return set()
+    with open(MANIFEST_FILE, 'r', encoding='utf-8') as f:
+        return {line.strip() for line in f if line.strip()}
+
+def add_to_manifest(filename: str) -> None:
+    """Add a processed transcript filename to manifest."""
+    with open(MANIFEST_FILE, 'a', encoding='utf-8') as f:
+        f.write(f"{filename}\n")
+    print(f"   📝 Added to manifest: {filename}")
+
+# ============================================================
+# GEMINI REST API HELPERS
+# ============================================================
+def discover_active_model(api_key: str) -> str:
+    """Dynamically query Google AI Studio for the best available model."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as response:
+            if response.status == 200:
+                data = json.loads(response.read().decode('utf-8'))
+                models = data.get("models", [])
+                model_names = [m.get("name", "").replace("models/", "") for m in models]
+                for preferred in ["gemini-3.6-flash", "gemini-3.6-thinking", "gemini-2.5-flash", "gemini-1.5-flash"]:
+                    if preferred in model_names:
+                        return preferred
+                for name in model_names:
+                    if "gemini" in name:
+                        return name
+    except Exception:
+        pass
+    return "gemini-1.5-flash"
+
+def call_gemini_rest(prompt: str, system_instruction: str = None, api_key: str = None) -> str:
+    """Direct REST call to Google Gemini API."""
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise ValueError("GEMINI_API_KEY environment variable is not set.")
+
+    model = discover_active_model(key)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+
     payload = {
-        "contents": [{
-            "parts": [{
-                "text": prompt
-            }]
-        }],
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 0.2
+            "temperature": 0.3,
+            "maxOutputTokens": 4096
         }
     }
-    
-    body = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    
-    try:
-        with urllib.request.urlopen(req) as response:
-            res_data = json.loads(response.read().decode())
-            text_out = res_data['candidates'][0]['content']['parts'][0]['text']
-            return text_out.strip()
-    except urllib.error.HTTPError as e:
-        err_msg = e.read().decode()
-        print(f"[!] HTTP Error {e.code}: {err_msg}")
-        raise e
-    except Exception as e:
-        print(f"[!] Failed to generate content: {e}")
-        raise e
 
-def run_sweep(vault_dir, transcript_dir, dry_run=False):
-    print_banner()
-    
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        print("[!] ERROR: GEMINI_API_KEY environment variable is not set.")
-        print("    Please set it in your session before running this script.")
-        sys.exit(1)
-        
-    model_name = select_best_model(api_key)
-    print(f"[*] Target model locked: models/{model_name}")
-    
-    # Read transcripts
-    if not os.path.isdir(transcript_dir):
-        print(f"[!] ERROR: Transcript directory '{transcript_dir}' does not exist.")
-        sys.exit(1)
-        
-    transcripts = [f for f in os.listdir(transcript_dir) if f.endswith('.txt')]
-    if not transcripts:
-        print(f"[!] No transcript .txt files found in '{transcript_dir}'.")
-        sys.exit(1)
-        
-    # Read vault notes (scan recursively)
-    vault_notes = []
-    for root, dirs, files in os.walk(vault_dir):
-        for file in files:
-            if file.endswith('.md'):
-                full_path = os.path.join(root, file)
-                # Compute path relative to vault root
-                rel_path = os.path.relpath(full_path, vault_dir)
-                vault_notes.append(rel_path)
-                
-    if not vault_notes:
-        print(f"[!] No vault notes (.md) found in '{vault_dir}'.")
-        sys.exit(1)
-        
-    print(f"[*] Found {len(transcripts)} transcripts and {len(vault_notes)} vault notes.")
-    print("-" * 80)
-    
-    # Compute correct mappings
-    mappings = []
-    for t in transcripts:
-        t_words = clean_string_for_matching(t)
-        best_note = None
-        best_score = -1.0
-        
-        for n in vault_notes:
-            n_words = clean_string_for_matching(n)
-            score = compute_match_score(t_words, n_words)
-            if score > best_score:
-                best_score = score
-                best_note = n
-                
-        mappings.append((t, best_note, best_score))
-        
-    # Display pre-run plan
-    print("[*] Proposed Pairings Plan:")
-    for t, n, score in mappings:
-        print(f"  📂 Transcript: '{t}'")
-        print(f"  🎯 Matches:    '{n}' (Score: {score:.2f})")
-        print("  " + "-" * 40)
-        
-    if dry_run:
-        print("[*] Dry run complete. No modifications were written.")
-        return
-        
-    # Process
-    success_count = 0
-    failure_count = 0
-    
-    for t, n, score in mappings:
-        t_path = os.path.join(transcript_dir, t)
-        n_path = os.path.join(vault_dir, n)
-        
-        print(f"\n[*] Restructuring '{n}' using '{t}'...")
-        try:
-            with open(t_path, 'r', encoding='utf-8', errors='ignore') as f:
-                t_content = f.read()
-                
-            with open(n_path, 'r', encoding='utf-8', errors='ignore') as f:
-                n_content = f.read()
-                
-            cleaned_transcript = strip_timestamps(t_content)
-            
-            # Restructure
-            restructured = generate_playbook_content(api_key, model_name, n_content, cleaned_transcript)
-            
-            # Save
-            with open(n_path, 'w', encoding='utf-8') as f:
-                f.write(restructured)
-                
-            print(f"  [SUCCESS] Overwrote restructured playbook to '{n}'")
-            success_count += 1
-        except Exception as e:
-            print(f"  [FAILED] Could not process pairing: {e}")
-            failure_count += 1
-            
-    print("\n" + "=" * 80)
-    print(f"[*] Batch run complete. Success: {success_count} | Failures: {failure_count}")
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            if response.status == 200:
+                res_body = json.loads(response.read().decode('utf-8'))
+                try:
+                    return res_body["candidates"][0]["content"]["parts"][0]["text"]
+                except (KeyError, IndexError) as e:
+                    raise RuntimeError(f"Unexpected API response structure: {res_body}") from e
+            else:
+                raise RuntimeError(f"API Error HTTP {response.status}: {response.read().decode('utf-8')}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP Error {e.code}: {e.read().decode('utf-8')}") from e
+
+# ============================================================
+# MAIN PROCESSING
+# ============================================================
+def process_transcript(transcript_text: str, filename: str, api_key: str = None) -> str:
+    """Transform raw transcript into a markdown note using Gemini."""
+    user_prompt = f"Source Filename: {filename}\n\nTranscript Content:\n{transcript_text}"
+    return call_gemini_rest(
+        prompt=user_prompt,
+        system_instruction=SYSTEM_PROMPT,
+        api_key=api_key
+    )
+
+def run_sweep(vault_dir: Path, transcript_dir: Path, overwrite: bool = False,
+              keep_transcripts: bool = False, dry_run: bool = False):
+    print("=" * 80)
+    print("  Pristine REST Manual Transcript Ingestor (v8 Typed‑Edge Edition)")
+    print("  Generates notes with full typed edges and internal links.")
     print("=" * 80)
 
+    if not vault_dir.exists():
+        print(f"❌ [ERROR] Vault root directory does not exist: {vault_dir}")
+        sys.exit(1)
+
+    if not transcript_dir.exists():
+        print(f"❌ [ERROR] Transcript intake directory does not exist: {transcript_dir}")
+        print(f"   Please place raw .txt transcripts inside: {transcript_dir}")
+        sys.exit(1)
+
+    transcripts = list(transcript_dir.glob("*.txt"))
+    if not transcripts:
+        print(f"⚠️ No .txt transcript files found in: {transcript_dir}")
+        return
+
+    # Load manifest to skip already processed
+    manifest = load_manifest()
+    to_process = [t for t in transcripts if t.name not in manifest]
+    skipped = len(transcripts) - len(to_process)
+
+    if skipped > 0:
+        print(f"⏭️ Skipping {skipped} already processed transcript(s) (from manifest).")
+
+    if not to_process:
+        print("✅ All transcripts have already been processed. Nothing to do.")
+        return
+
+    print(f"📂 Scanning transcripts folder: {transcript_dir}")
+    print(f"🎯 Target Flat Vault Root:    {vault_dir}")
+    print(f"📦 New transcripts to process: {len(to_process)}\n")
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not dry_run and not api_key:
+        print("❌ [ERROR] GEMINI_API_KEY environment variable is not defined.")
+        sys.exit(1)
+
+    success_count = 0
+    failure_count = 0
+    deleted_count = 0
+
+    for t_path in to_process:
+        print(f"🔄 Processing transcript: {t_path.name}...")
+        try:
+            raw_text = t_path.read_text(encoding="utf-8", errors="ignore")
+            if not raw_text.strip():
+                print(f"⚠️ [SKIP] Transcript file is empty: {t_path.name}")
+                continue
+
+            if dry_run:
+                print(f"   [DRY-RUN] Would synthesize '{t_path.name}' into vault root.")
+                success_count += 1
+                continue
+
+            # Generate markdown note via Gemini
+            synthesized_md = process_transcript(raw_text, t_path.stem, api_key=api_key)
+
+            # Extract the filename from the generated markdown (it should start with "### File: ...")
+            filename_match = re.search(r"###\s*File:\s*(.*?)(?:\n|$)", synthesized_md)
+            if filename_match:
+                raw_filename = filename_match.group(1).strip()
+                safe_name = re.sub(r'[\\/*?:"<>|]', '', raw_filename)
+            else:
+                # Fallback: use stem with "A - " prefix if not already
+                base = re.sub(r'[^a-zA-Z0-9_\- ]', '', t_path.stem).strip()
+                if not base.startswith("A - "):
+                    base = f"A - {base}"
+                safe_name = base
+
+            if not safe_name.endswith(".md"):
+                safe_name += ".md"
+
+            output_path = vault_dir / safe_name
+
+            if output_path.exists() and not overwrite:
+                print(f"⚠️ [CONFLICT] Output file already exists: {safe_name}. Use --overwrite to replace.")
+                failure_count += 1
+                continue
+
+            output_path.write_text(synthesized_md, encoding="utf-8")
+            print(f"   [SAVED] Created atomic note: {safe_name}")
+            success_count += 1
+
+            # Add to manifest
+            add_to_manifest(t_path.name)
+
+            if not keep_transcripts:
+                t_path.unlink()
+                print(f"   [CLEANUP] Deleted raw transcript: {t_path.name}")
+                deleted_count += 1
+
+        except Exception as e:
+            print(f"❌ [ERROR] Failed processing {t_path.name}: {e}")
+            failure_count += 1
+
+    print("\n" + "=" * 80)
+    print(f"[*] Ingestion run complete.")
+    print(f"    Success: {success_count} | Failures: {failure_count} | Cleaned Transcripts: {deleted_count}")
+    print("=" * 80)
+
+# ============================================================
+# COMMAND LINE ENTRY
+# ============================================================
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Pristine REST manual transcript ingestor (v7 Playbook Standard)")
-    parser.add_argument("--vault", required=True, help="Absolute path to your Obsidian Vault root")
-    parser.add_argument("--transcript-dir", default="transcripts", help="Folder containing transcript .txt files")
-    parser.add_argument("--dry-run", action="store_true", help="Audit match results without calling Gemini or writing files")
-    
+    parser = argparse.ArgumentParser(description="Manual Transcript Ingestor v8 (Typed‑Edge Edition)")
+    parser.add_argument("--vault", default=str(VAULT_ROOT), help="Absolute path to your flat Obsidian Vault root")
+    parser.add_argument("--transcript-dir", default=str(DEFAULT_TRANSCRIPT_DIR), help="Folder containing raw transcript .txt files")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite output file if it already exists in vault root")
+    parser.add_argument("--keep-transcripts", action="store_true", help="Do not delete raw transcript .txt files after successful ingestion")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate execution without calling Gemini API or writing files")
+
     args = parser.parse_args()
-    run_sweep(args.vault, args.transcript_dir, dry_run=args.dry_run)
+    run_sweep(
+        vault_dir=Path(args.vault),
+        transcript_dir=Path(args.transcript_dir),
+        overwrite=args.overwrite,
+        keep_transcripts=args.keep_transcripts,
+        dry_run=args.dry_run
+    )

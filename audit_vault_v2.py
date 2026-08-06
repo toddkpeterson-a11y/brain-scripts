@@ -1,164 +1,205 @@
 # audit_vault_v2.py
 """
-Vault Compliance Auditor (v2 Modular Edition).
-Scans active and knowledge markdown folders to grade files against OKF metadata standards.
-Uses centralized config.py and vault_utils.py.
+Vault Compliance Auditor (v2 Flat & Typed-Edge Edition)
+Location: C:/Users/ToddK/Documents/Developer/brain-scripts/audit_vault_v2.py
+
+Scans the flat Markdown vault to grade files against metadata standards, 
+link density, and typed edge completeness. Excludes system and private folders.
 """
 
-import sys
+import os
+import re
 import csv
+import sys
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
 
-# Ensure we can import config and vault_utils if located in current folder or parent
-sys.path.append(str(Path(__file__).parent))
+# --- Vault Path & Exclusion Configuration ---
+# Uses OS environment variable if set, otherwise defaults to local Brain path
+DEFAULT_VAULT_PATH = Path("C:/Users/ToddK/Documents/Brain")
+VAULT_ROOT = Path(os.getenv("VAULT_ROOT", DEFAULT_VAULT_PATH))
 
-try:
-    from config import VAULT_CONFIG
-    from vault_utils import read_file_safe, parse_frontmatter, parse_yaml_simple
-except ImportError:
-    print("[ERROR] Could not import 'config' or 'vault_utils'. Please ensure config.py and vault_utils.py are in the same folder.")
-    sys.exit(1)
+# Folders to completely ignore during the audit sweep
+EXCLUDED_FOLDERS = {
+    "00_CORE",
+    "Templates",
+    "Personal",
+    "Google AI Studio",
+    ".obsidian",
+    ".git",
+    ".trash",
+    "scripts"
+}
 
-def calculate_file_score(metadata: Dict[str, Any], body: str) -> float:
+# --- OKF Metadata Standards & Typed Edges ---
+MANDATORY_KEYS = ["type", "title", "description", "tags", "status", "last_updated"]
+TYPED_EDGE_KEYS = ["supports", "depends_on", "contradicts", "derived_from"]
+
+
+def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     """
-    Grades file based on metadata completeness and formatting standard.
+    Extracts YAML frontmatter dictionary and remaining markdown body.
+    """
+    frontmatter = {}
+    body = content
+
+    if content.startswith("---"):
+        parts = content.split("---", 2)
+        if len(parts) >= 3:
+            raw_yaml = parts[1]
+            body = parts[2].strip()
+
+            # Parse simple YAML key-values without heavy pyyaml dependency
+            current_key = None
+            for line in raw_yaml.splitlines():
+                line_str = line.strip()
+                if not line_str or line_str.startswith("#"):
+                    continue
+
+                if ":" in line_str and not line_str.startswith("-"):
+                    k, v = line_str.split(":", 1)
+                    current_key = k.strip()
+                    val = v.strip().strip("\"'")
+                    if val:
+                        frontmatter[current_key] = val
+                    else:
+                        frontmatter[current_key] = []
+                elif line_str.startswith("-") and current_key:
+                    val = line_str.lstrip("- ").strip().strip("\"'")
+                    if isinstance(frontmatter[current_key], list):
+                        frontmatter[current_key].append(val)
+                    else:
+                        frontmatter[current_key] = [val]
+
+    return frontmatter, body
+
+
+def calculate_file_score(metadata: Dict[str, Any], body: str) -> Dict[str, Any]:
+    """
+    Grades file based on metadata completeness, typed edges, and content health.
     Total score: 0 to 100.
     """
     score = 0.0
-    
-    # 1. Mandatory YAML Frontmatter fields (45% max)
-    mandatory = VAULT_CONFIG.mandatory_yaml_keys
-    found_mandatory_count = sum(1 for k in mandatory if k in metadata and metadata[k])
-    score += (found_mandatory_count / len(mandatory)) * 45.0
-    
-    # 2. Helpful secondary tags (25% max)
-    optional_keys = ["tags", "topics", "status", "priority"]
-    found_optional_count = sum(1 for k in optional_keys if k in metadata and metadata[k])
-    score += (found_optional_count / len(optional_keys)) * 25.0
-    
-    # 3. Linked connectivity status (15% max)
-    # Check if the body text contains outbound wiki links [[Another File]]
-    if "[[" in body:
-        score += 15.0
-        
-    # 4. Content depth (15% max)
-    words = len(body.split())
-    if words > 500:
-        score += 15.0
-    elif words > 150:
+
+    # 1. Mandatory Metadata Keys (40 points)
+    found_mandatory = [k for k in MANDATORY_KEYS if k in metadata and metadata[k]]
+    mandatory_score = (len(found_mandatory) / len(MANDATORY_KEYS)) * 40.0
+    score += mandatory_score
+
+    # 2. Typed Edges Check (20 points)
+    found_edges = [k for k in TYPED_EDGE_KEYS if k in metadata and metadata[k]]
+    edge_score = (len(found_edges) / len(TYPED_EDGE_KEYS)) * 20.0 if found_edges else 0.0
+    score += edge_score
+
+    # 3. Internal Links Density ([[Note]]) (20 points)
+    internal_links = re.findall(r"\[\[(.*?)\]\]", body)
+    if len(internal_links) >= 3:
+        score += 20.0
+    elif len(internal_links) > 0:
         score += 10.0
-    elif words > 50:
-        score += 5.0
-        
-    return round(score, 1)
 
-def grade_priority(score: float, has_url: bool) -> str:
-    if score >= 80:
-        return "Low - Good"
-    elif score >= 60:
-        return "Low - Monitor"
-    elif not has_url and score < 40:
-        return "High - Restore URL"
-    elif score < 50:
-        return "High - Improve"
-    else:
-        return "Medium - Review"
+    # 4. Content Structure & Word Count (20 points)
+    word_count = len(body.split())
+    if word_count >= 50:
+        score += 10.0
+    if re.search(r"^#+\s", body, re.MULTILINE):  # Has markdown headings
+        score += 10.0
 
-def scan_folder(folder_path: Path) -> List[Dict[str, Any]]:
+    return {
+        "Score": round(score, 1),
+        "Mandatory_Keys": f"{len(found_mandatory)}/{len(MANDATORY_KEYS)}",
+        "Typed_Edges": len(found_edges),
+        "Internal_Links": len(internal_links),
+        "Word_Count": word_count
+    }
+
+
+def audit_vault() -> List[Dict[str, Any]]:
+    """
+    Traverses the vault directory and audits all active markdown notes.
+    """
+    if not VAULT_ROOT.exists():
+        print(f"❌ [ERROR] Vault directory not found at: {VAULT_ROOT}")
+        sys.exit(1)
+
+    print(f"🔍 Starting Vault Audit on: {VAULT_ROOT}")
+    print(f"🚫 Ignoring control folders: {', '.join(sorted(EXCLUDED_FOLDERS))}\n")
+
     results = []
-    if not folder_path.exists():
-        print(f"  [WARN] Path does not exist: {folder_path}")
-        return results
-        
-    for file_path in folder_path.rglob("*.md"):
-        # Ignore dotfiles, temp files, trash backups
-        if file_path.name.startswith(".") or ".trash" in file_path.parts:
-            continue
-            
-        try:
-            content, enc = read_file_safe(file_path)
-            fm_text, _, body = parse_frontmatter(content)
-            metadata = parse_yaml_simple(fm_text) if fm_text else {}
-            
-            # Audit specifics
-            score = calculate_file_score(metadata, body)
-            
-            # Check fields
-            has_url = "url" in metadata or "Video URL" in metadata or "Source URL" in metadata
-            has_video = "Video URL" in metadata or ("url" in metadata and "youtube" in str(metadata.get("url", "")))
-            
-            priority = grade_priority(score, has_url)
-            
+
+    for root, dirs, files in os.walk(VAULT_ROOT):
+        # Prune excluded directories in-place so os.walk skips them recursively
+        dirs[:] = [d for d in dirs if d not in EXCLUDED_FOLDERS]
+
+        for file in files:
+            if not file.endswith(".md"):
+                continue
+
+            file_path = Path(root) / file
+            rel_path = file_path.relative_to(VAULT_ROOT)
+
+            try:
+                content = file_path.read_text(encoding="utf-8")
+            except Exception as e:
+                print(f"⚠️ Could not read file {rel_path}: {e}")
+                continue
+
+            metadata, body = parse_frontmatter(content)
+            grade = calculate_file_score(metadata, body)
+
             results.append({
-                "Filename": file_path.name,
-                "RelativePath": file_path.relative_to(VAULT_CONFIG.vault_path),
-                "Encoding": enc,
-                "Score": score,
-                "Type": metadata.get("type", "Unknown"),
-                "Title": metadata.get("title", "Untitled"),
-                "HasURL": "Yes" if has_url else "No",
-                "HasVideo": "Yes" if has_video else "No",
-                "Priority": priority,
-                "WordCount": len(body.split())
+                "Filename": file,
+                "Relative_Path": str(rel_path),
+                "Type": metadata.get("type", "UNKNOWN"),
+                "Status": metadata.get("status", "ACTIVE"),
+                "Score": grade["Score"],
+                "Mandatory_Keys": grade["Mandatory_Keys"],
+                "Typed_Edges": grade["Typed_Edges"],
+                "Internal_Links": grade["Internal_Links"],
+                "Word_Count": grade["Word_Count"]
             })
-        except Exception as e:
-            print(f"  [ERROR] Failed to audit file {file_path.name}: {e}")
-            
+
     return results
 
-def run_audit():
-    print(f"🔍 Scanning vault at: {VAULT_CONFIG.vault_path}")
-    
-    all_results = []
-    all_results.extend(scan_folder(VAULT_CONFIG.active_path))
-    all_results.extend(scan_folder(VAULT_CONFIG.knowledge_path))
-    
-    if not all_results:
-        print("[!] No markdown files found to audit. Check vault_path config.")
+
+def print_summary(results: List[Dict[str, Any]]) -> None:
+    """
+    Outputs compliance distribution metrics to console and writes vault_audit.csv.
+    """
+    total_files = len(results)
+    if total_files == 0:
+        print("⚠️ No markdown files found to audit.")
         return
-        
-    total_files = len(all_results)
-    files_with_url = sum(1 for r in all_results if r["HasURL"] == "Yes")
-    files_with_video = sum(1 for r in all_results if r["HasVideo"] == "Yes")
-    avg_score = sum(r["Score"] for r in all_results) / total_files
-    
-    # Calculate distributions
-    excellent = [r for r in all_results if r["Score"] >= 80]
-    good = [r for r in all_results if 60 <= r["Score"] < 80]
-    needs_work = [r for r in all_results if 40 <= r["Score"] < 60]
-    poor = [r for r in all_results if r["Score"] < 40]
-    
-    print("\n📊 Audit Complete!")
-    print(f"   Total files:   {total_files}")
-    print(f"   Files with URL:{files_with_url}")
-    print(f"   Files with Video:{files_with_video}")
-    print(f"   Average score: {avg_score:.1f}")
-    
+
+    avg_score = sum(r["Score"] for r in results) / total_files
+    excellent = [r for r in results if r["Score"] >= 80]
+    good = [r for r in results if 60 <= r["Score"] < 80]
+    needs_work = [r for r in results if 40 <= r["Score"] < 60]
+    poor = [r for r in results if r["Score"] < 40]
+
+    print("📊 Audit Complete!")
+    print(f"   Total Notes Audited: {total_files}")
+    print(f"   Average Quality Score: {avg_score:.1f} / 100")
     print("\n📈 Score Distribution:")
-    print(f"   Excellent (80-100): {len(excellent)}")
-    print(f"   Good (60-79):       {len(good)}")
-    print(f"   Needs Work (40-59): {len(needs_work)}")
-    print(f"   Poor (0-39):        {len(poor)}")
-    
-    # Save results to vault_audit.csv in Vault Root
-    output_csv = VAULT_CONFIG.vault_path / "vault_audit.csv"
+    print(f"   🟢 Excellent (80-100): {len(excellent)}")
+    print(f"   🟡 Good (60-79):       {len(good)}")
+    print(f"   🟠 Needs Work (40-59): {len(needs_work)}")
+    print(f"   🔴 Poor (0-39):        {len(poor)}")
+
+    # Save CSV report to 00_CORE or Vault Root
+    output_dir = VAULT_ROOT / "00_CORE" if (VAULT_ROOT / "00_CORE").exists() else VAULT_ROOT
+    output_csv = output_dir / "vault_audit.csv"
+
     try:
-        with open(output_csv, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, fieldnames=all_results[0].keys())
+        with open(output_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=results[0].keys())
             writer.writeheader()
-            writer.writerows(all_results)
-        print(f"\n✅ Compliance Audit saved to: {output_csv}")
+            writer.writerows(results)
+        print(f"\n✅ Audit report saved to: {output_csv}")
     except Exception as e:
-        print(f"\n[!] Failed to save CSV output: {e}")
+        print(f"❌ Failed to write CSV report: {e}")
+
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Modular Vault Auditor")
-    parser.add_argument("--vault", type=str, help="Override default vault path")
-    args = parser.parse_args()
-    
-    if args.vault:
-        VAULT_CONFIG.vault_path = Path(args.vault)
-        
-    run_audit()
+    audit_data = audit_vault()
+    print_summary(audit_data)
